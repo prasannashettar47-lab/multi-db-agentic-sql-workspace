@@ -45,7 +45,51 @@ CURRENT_DB: str | None = None
 NEW_SESSION_DBS: set[str] = set()
 ADMIN_SESSION_AUTHENTICATED = False
 
+import sqlite3
 
+
+def execute_atomic_batch(db_path: str, queries: list[dict]) -> bool:
+    """
+    Displays all proposed mutating queries, asks for ONE batch yes/no confirmation,
+    and executes all queries inside a single atomic transaction.
+    If ANY query or runtime step fails, rolls back the entire batch.
+    """
+    if not queries:
+        return True
+
+    print(f"\n--- Proposed Batch ({len(queries)} action(s) on {db_path}) ---")
+    for idx, q in enumerate(queries, start=1):
+        print(f"  {idx}. [{q['action_type']}] {q['description']}")
+        print(f"     SQL: {q['sql']}")
+
+    confirm = input(f"\nApprove executing all {len(queries)} action(s) as an atomic batch? (yes/no): ").strip().lower()
+    if confirm != "yes":
+        print("Batch cancelled. No changes were made.")
+        return False
+
+    conn = None
+    try:
+        # isolation_level=None lets us control BEGIN / COMMIT / ROLLBACK explicitly
+        conn = sqlite3.connect(db_path, isolation_level=None)
+        cursor = conn.cursor()
+
+        cursor.execute("BEGIN TRANSACTION;")
+        for q in queries:
+            cursor.execute(q["sql"])
+
+        cursor.execute("COMMIT;")
+        print(f"Batch committed! All {len(queries)} action(s) succeeded.")
+        return True
+
+    except (sqlite3.Error, Exception) as err:
+        if conn:
+            conn.execute("ROLLBACK;")
+        print(f"[ROLLBACK] Batch failed ({err}). All partial changes were undone.")
+        return False
+
+    finally:
+        if conn:
+            conn.close()
 def show_startup_databases() -> None:
     """Displays existing .db files on launch without connecting to any of them."""
     dbs = list_available_databases()
