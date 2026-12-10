@@ -1,12 +1,14 @@
 import os
+import csv
 import sqlite3
 import getpass
 from dotenv import load_dotenv
+from faker import Faker
 from google import genai
 from google.genai import types
-from google.genai.errors import ServerError, ClientError
 from pydantic import ValidationError
-from models import SQLResponse
+
+from models import SQLResponse, BulkDataAction
 from schema_reader import (
     sanitize_db_name,
     list_available_databases,
@@ -21,6 +23,8 @@ from schema_reader import (
 
 load_dotenv()
 
+fake = Faker("en_IN")
+
 # Fail fast (10s timeout, max 1 attempt per model) so fallback switches immediately
 client = genai.Client(
     api_key=os.getenv("GEMINI_API_KEY"),
@@ -29,6 +33,7 @@ client = genai.Client(
         retry_options=types.HttpRetryOptions(attempts=1),
     ),
 )
+
 ADMIN_USER = os.getenv("ADMIN_USERNAME")
 ADMIN_PASS = os.getenv("ADMIN_PASSWORD")
 
@@ -45,7 +50,86 @@ CURRENT_DB: str | None = None
 NEW_SESSION_DBS: set[str] = set()
 ADMIN_SESSION_AUTHENTICATED = False
 
-import sqlite3
+
+def _generate_fake_value(col_name: str, col_type: str):
+    """Maps any column name/type dynamically to realistic Faker values."""
+    name = col_name.lower()
+    ctype = col_type.upper()
+
+    if "email" in name:
+        return fake.unique.email()
+    if "phone" in name or "mobile" in name:
+        return fake.phone_number()
+    if "city" in name or "location" in name:
+        return fake.city()
+    if "name" in name:
+        return fake.name()
+    if "branch" in name or "dept" in name or "department" in name:
+        return fake.random_element(["CSE", "ECE", "AI&ML", "EEE", "MECH"])
+    if "cgpa" in name or "gpa" in name:
+        return round(fake.pyfloat(min_value=6.0, max_value=9.9), 2)
+    if "price" in name or "salary" in name or "amount" in name or "REAL" in ctype or "FLOAT" in ctype:
+        return round(fake.pyfloat(min_value=10.0, max_value=9999.0), 2)
+    if "INT" in ctype:
+        return fake.random_int(min=1, max=100)
+    return fake.word().capitalize()
+
+
+def execute_bulk_action(db_path: str, plan: BulkDataAction) -> str:
+    """Executes high-volume seeding or streaming CSV exports safely in Python."""
+    # Validate table_name against sqlite_master (blocks SQL injection)
+    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+        valid_tables = {
+            row[0]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if plan.table_name not in valid_tables:
+            raise ValueError(f"Table '{plan.table_name}' does not exist in {db_path}.")
+
+        # Inspect columns: (cid, name, type, notnull, dflt_value, pk)
+        col_info = conn.execute(f"PRAGMA table_info({plan.table_name})").fetchall()
+
+    if plan.action == "BULK_SEED":
+        fake.unique.clear()
+        # Skip INTEGER PRIMARY KEY autoincrement columns so SQLite assigns IDs cleanly
+        insert_cols = [
+            (col[1], col[2])
+            for col in col_info
+            if not (col[5] == 1 and "INT" in col[2].upper())
+        ]
+        if not insert_cols:
+            raise ValueError(f"No insertable columns found in '{plan.table_name}'.")
+
+        col_names = ", ".join(c[0] for c in insert_cols)
+        placeholders = ", ".join("?" for _ in insert_cols)
+        rows = [
+            tuple(_generate_fake_value(cname, ctype) for cname, ctype in insert_cols)
+            for _ in range(plan.row_count)
+        ]
+
+        with sqlite3.connect(db_path) as conn:
+            conn.executemany(
+                f"INSERT INTO {plan.table_name} ({col_names}) VALUES ({placeholders})",
+                rows,
+            )
+        return f"Inserted {len(rows)} validated rows into '{plan.table_name}'."
+
+    elif plan.action == "EXPORT_CSV":
+        safe_csv_name = os.path.basename(plan.output_path) or "export.csv"
+        if not safe_csv_name.lower().endswith(".csv"):
+            safe_csv_name += ".csv"
+
+        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+            cursor = conn.execute(f"SELECT * FROM {plan.table_name}")
+            headers = [desc[0] for desc in cursor.description]
+            with open(safe_csv_name, "w", newline="", encoding="utf-8") as f:
+                writer = csv.writer(f)
+                writer.writerow(headers)
+                while chunk := cursor.fetchmany(1000):  # Streams 1,000 rows at a time
+                    writer.writerows(chunk)
+        return f"Streamed '{plan.table_name}' to {safe_csv_name} safely."
+
+    raise ValueError(f"Unsupported bulk action: {plan.action}")
 
 
 def execute_atomic_batch(db_path: str, queries: list[dict]) -> bool:
@@ -90,6 +174,8 @@ def execute_atomic_batch(db_path: str, queries: list[dict]) -> bool:
     finally:
         if conn:
             conn.close()
+
+
 def show_startup_databases() -> None:
     """Displays existing .db files on launch without connecting to any of them."""
     dbs = list_available_databases()
@@ -198,21 +284,25 @@ Active Database Schema:
 {schema}
 
 Rules:
-1. Database File Operations ALWAYS take priority—even if a database is already connected:
-   - CREATE a new .db file: set `db_file_action="CREATE"`, `target_db="<name>.db"`. (Never generate SQL `CREATE DATABASE`).
-   - CONNECT/SWITCH to an existing .db file: set `db_file_action="SWITCH"`, `target_db="<name>.db"`.
-   - RENAME a .db file: set `db_file_action="RENAME"`, `target_db="<old>.db"`, `new_db_name="<new>.db"`.
-   - DELETE a .db file: set `db_file_action="DELETE"`, `target_db="<name>.db"`.
-2. If Current Active Database is NONE and the user did NOT ask for a database file action, leave `db_file_action=None`, `queries=[]`, and explain in `reasoning` that they must connect to or create a .db file first.
-3. If the user ALSO asks to create tables or run queries in that same prompt, include them in `queries`.
+1. Compound Single-Prompt Requests: A single user prompt may combine creating/switching a .db file, creating tables (`ADMIN_DDL`), inserting/querying data (`WRITE`/`READ`), AND/OR running a bulk action (`bulk_action`). Populate ALL relevant fields in one response—they will execute in strict order: (1) db_file_action -> (2) queries -> (3) bulk_action.
+2. Database File Operations:
+  - CREATE a new .db file: set `db_file_action="CREATE"`, `target_db="<name>.db"`. (Never generate SQL `CREATE DATABASE`).
+  - CONNECT/SWITCH to an existing .db file: set `db_file_action="SWITCH"`, `target_db="<name>.db"`.
+  - RENAME a .db file: set `db_file_action="RENAME"`, `target_db="<old>.db"`, `new_db_name="<new>.db"`.
+  - DELETE a .db file: set `db_file_action="DELETE"`, `target_db="<name>.db"`.
+3. If Current Active Database is NONE and the user did NOT ask for a database file action, leave `db_file_action=None`, `queries=[]`, and explain in `reasoning` that they must connect to or create a .db file first.
 4. Use ONLY valid SQLite syntax. (SQLite has no TRUNCATE; use DELETE FROM table_name; as WRITE).
-5. Categorize action_type accurately:
-   - "READ" for SELECT, WITH, or PRAGMA.
-   - "WRITE" for INSERT, UPDATE, or DELETE.
-   - "ADMIN_DDL" for CREATE TABLE, DROP TABLE, or ALTER TABLE.
+5. Categorize action_type accurately in `queries`:
+  - "READ" for SELECT, WITH, or PRAGMA.
+  - "WRITE" for INSERT, UPDATE, or DELETE.
+  - "ADMIN_DDL" for CREATE TABLE, DROP TABLE, or ALTER TABLE (always place CREATE TABLE before any INSERT in `queries`).
 6. Never generate ATTACH or PRAGMA writable_schema. If requested, set is_safe=False.
 7. If a FOREIGN KEY constraint fails, do NOT invent dummy parent records. Return empty `queries` and explain which parent ID is missing.
-8. User Request: {user_question}
+8. Bulk Operations (`bulk_action`):
+  - Use `BULK_SEED` ONLY when the user explicitly asks to generate synthetic, fake, dummy, or random test records (e.g., "generate 1000 random records").
+  - NEVER use `BULK_SEED` when the user provides explicit values (e.g., "(dlcd 34), (cn 26)")—use normal `WRITE` SQL `INSERT` statements in `queries` instead.
+  - Use `EXPORT_CSV` ONLY when the user explicitly asks to export or save a table to a `.csv` file.
+9. User Request: {user_question}
 """
 
     for attempt in range(1, max_retries + 1):
@@ -236,7 +326,7 @@ Rules:
             print("Blocked: Request was flagged as unsafe.")
             return
 
-        # Step A: Handle Database File Actions (CREATE, SWITCH, RENAME, DELETE)
+        # Step 1: Handle Database File Actions (CREATE, SWITCH, RENAME, DELETE)
         if parsed.db_file_action and parsed.target_db:
             try:
                 target = sanitize_db_name(parsed.target_db)
@@ -317,72 +407,96 @@ Rules:
                 else:
                     print("Deletion cancelled.")
 
-        # Ensure a database is active before running any SQL queries
         if not CURRENT_DB:
             if not parsed.db_file_action:
                 print("Action needed: No database is connected. Specify which .db file to connect to or create.")
             return
 
-        if not parsed.queries:
+        if not parsed.queries and not parsed.bulk_action:
             return
 
-        # Step B: Pre-validate SQL prefixes
-        for step in parsed.queries:
-            cleaned_sql = step.sql_query.strip().upper()
-            if step.action_type == "READ" and not cleaned_sql.startswith(READ_PREFIXES):
-                print(f"Blocked invalid READ query: {step.sql_query}")
-                return
-            if step.action_type == "WRITE" and not cleaned_sql.startswith(WRITE_PREFIXES):
-                print(f"Blocked invalid WRITE query: {step.sql_query}")
-                return
-            if step.action_type == "ADMIN_DDL" and not cleaned_sql.startswith(DDL_PREFIXES):
-                print(f"Blocked invalid ADMIN_DDL query: {step.sql_query}")
-                return
-
-        # Step C: Execute queries against CURRENT_DB
-        try:
+        # Step 2: Pre-validate & Execute SQL Queries (DDL first, then WRITE/READ)
+        if parsed.queries:
             for step in parsed.queries:
-                print(f"\n[{step.label}] ({step.action_type} on {CURRENT_DB})")
-                print(f"SQL: {step.sql_query}")
+                cleaned_sql = step.sql_query.strip().upper()
+                if step.action_type == "READ" and not cleaned_sql.startswith(READ_PREFIXES):
+                    print(f"Blocked invalid READ query: {step.sql_query}")
+                    return
+                if step.action_type == "WRITE" and not cleaned_sql.startswith(WRITE_PREFIXES):
+                    print(f"Blocked invalid WRITE query: {step.sql_query}")
+                    return
+                if step.action_type == "ADMIN_DDL" and not cleaned_sql.startswith(DDL_PREFIXES):
+                    print(f"Blocked invalid ADMIN_DDL query: {step.sql_query}")
+                    return
 
-                if step.action_type == "READ":
-                    rows = execute_read_only_query(step.sql_query, CURRENT_DB)
-                    if not rows:
-                        print("  (No rows found — table is empty)")
-                    else:
-                        for row in rows:
-                            print(f"  {row}")
+            try:
+                for step in parsed.queries:
+                    print(f"\n[{step.label}] ({step.action_type} on {CURRENT_DB})")
+                    print(f"SQL: {step.sql_query}")
 
-                elif step.action_type == "WRITE":
-                    approval = input("Approve executing this data modification? (yes/no): ")
-                    if approval.strip().lower() == "yes":
-                        affected = execute_write_query(step.sql_query, CURRENT_DB)
-                        print(f"  Committed! Rows affected: {affected}")
-                    else:
-                        print("  Skipped by user.")
+                    if step.action_type == "READ":
+                        rows = execute_read_only_query(step.sql_query, CURRENT_DB)
+                        if not rows:
+                            print("  (No rows found — table is empty)")
+                        else:
+                            for row in rows[:50]:
+                                print(f"  {row}")
+                            if len(rows) > 50:
+                                print(f"  ... ({len(rows) - 50} more rows hidden. Say 'export table to CSV' to save all {len(rows)} rows.)")
 
-                elif step.action_type == "ADMIN_DDL":
-                    if CURRENT_DB not in NEW_SESSION_DBS:
-                        if not authenticate_head_user(f"Modify schema of '{CURRENT_DB}'"):
-                            print("Access Denied: Only headuser can modify existing databases.")
-                            return
+                    elif step.action_type == "WRITE":
+                        approval = input("Approve executing this data modification? (yes/no): ")
+                        if approval.strip().lower() == "yes":
+                            affected = execute_write_query(step.sql_query, CURRENT_DB)
+                            print(f"  Committed! Rows affected: {affected}")
+                        else:
+                            print("  Skipped by user.")
 
-                    final_check = input(f"Confirm schema change [{step.sql_query}] on {CURRENT_DB}? (yes/no): ")
-                    if final_check.strip().lower() == "yes":
-                        execute_ddl_query(step.sql_query, CURRENT_DB)
-                        print("  Schema updated successfully!")
-                    else:
-                        print("  Cancelled.")
-            return
+                    elif step.action_type == "ADMIN_DDL":
+                        if CURRENT_DB not in NEW_SESSION_DBS:
+                            if not authenticate_head_user(f"Modify schema of '{CURRENT_DB}'"):
+                                print("Access Denied: Only headuser can modify existing databases.")
+                                return
 
-        except sqlite3.Error as db_error:
-            print(f"SQLite Error caught on {CURRENT_DB}: {db_error}")
-            conversation_prompt += f"""
+                        final_check = input(f"Confirm schema change [{step.sql_query}] on {CURRENT_DB}? (yes/no): ")
+                        if final_check.strip().lower() == "yes":
+                            execute_ddl_query(step.sql_query, CURRENT_DB)
+                            print("  Schema updated successfully!")
+                        else:
+                            print("  Cancelled.")
+                            return  # Stop dependent INSERT/BULK_SEED if CREATE TABLE was cancelled
+
+            except sqlite3.Error as db_error:
+                print(f"SQLite Error caught on {CURRENT_DB}: {db_error}")
+                conversation_prompt += f"""
 
 Previous attempt failed on {CURRENT_DB}!
 SQLite Error Message: {db_error}
 Fix the broken query in `queries` based on this error and the schema.
 """
+                continue
+
+        # Step 3: Execute High-Volume Bulk Actions AFTER tables exist
+        if parsed.bulk_action:
+            if parsed.bulk_action.action == "BULK_SEED":
+                if CURRENT_DB not in NEW_SESSION_DBS:
+                    if not authenticate_head_user(f"Bulk seed {parsed.bulk_action.row_count} rows into '{CURRENT_DB}'"):
+                        print("Access Denied: Only headuser can bulk-write to existing databases.")
+                        return
+                confirm = input(
+                    f"Approve bulk inserting {parsed.bulk_action.row_count} synthetic rows into '{parsed.bulk_action.table_name}' on {CURRENT_DB}? (yes/no): "
+                )
+                if confirm.strip().lower() != "yes":
+                    print("Bulk seed cancelled.")
+                    return
+
+            try:
+                result_msg = execute_bulk_action(CURRENT_DB, parsed.bulk_action)
+                print(f"  {result_msg}")
+            except (sqlite3.Error, ValueError) as err:
+                print(f"Bulk operation failed: {err}")
+
+        return
 
     print("\nFailed to generate valid queries after maximum retries.")
 
