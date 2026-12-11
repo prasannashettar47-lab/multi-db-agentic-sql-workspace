@@ -20,16 +20,19 @@ from schema_reader import (
     execute_write_query,
     execute_ddl_query,
 )
+from clarity_normalizer import normalize_query_results
+from excel_exporter import export_excel_report
+from bi_exporter import export_bi_bundle
 
 load_dotenv()
 
 fake = Faker("en_IN")
 
-# Fail fast (10s timeout, max 1 attempt per model) so fallback switches immediately
+# 25s timeout per attempt so structured report_spec payloads have room to complete
 client = genai.Client(
     api_key=os.getenv("GEMINI_API_KEY"),
     http_options=types.HttpOptions(
-        timeout=10_000,  # 10 seconds in milliseconds
+        timeout=25_000,  # 25 seconds in milliseconds
         retry_options=types.HttpRetryOptions(attempts=1),
     ),
 )
@@ -77,7 +80,6 @@ def _generate_fake_value(col_name: str, col_type: str):
 
 def execute_bulk_action(db_path: str, plan: BulkDataAction) -> str:
     """Executes high-volume seeding or streaming CSV exports safely in Python."""
-    # Validate table_name against sqlite_master (blocks SQL injection)
     with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
         valid_tables = {
             row[0]
@@ -86,12 +88,10 @@ def execute_bulk_action(db_path: str, plan: BulkDataAction) -> str:
         if plan.table_name not in valid_tables:
             raise ValueError(f"Table '{plan.table_name}' does not exist in {db_path}.")
 
-        # Inspect columns: (cid, name, type, notnull, dflt_value, pk)
         col_info = conn.execute(f"PRAGMA table_info({plan.table_name})").fetchall()
 
     if plan.action == "BULK_SEED":
         fake.unique.clear()
-        # Skip INTEGER PRIMARY KEY autoincrement columns so SQLite assigns IDs cleanly
         insert_cols = [
             (col[1], col[2])
             for col in col_info
@@ -125,7 +125,7 @@ def execute_bulk_action(db_path: str, plan: BulkDataAction) -> str:
             with open(safe_csv_name, "w", newline="", encoding="utf-8") as f:
                 writer = csv.writer(f)
                 writer.writerow(headers)
-                while chunk := cursor.fetchmany(1000):  # Streams 1,000 rows at a time
+                while chunk := cursor.fetchmany(1000):
                     writer.writerows(chunk)
         return f"Streamed '{plan.table_name}' to {safe_csv_name} safely."
 
@@ -133,11 +133,7 @@ def execute_bulk_action(db_path: str, plan: BulkDataAction) -> str:
 
 
 def execute_atomic_batch(db_path: str, queries: list[dict]) -> bool:
-    """
-    Displays all proposed mutating queries, asks for ONE batch yes/no confirmation,
-    and executes all queries inside a single atomic transaction.
-    If ANY query or runtime step fails, rolls back the entire batch.
-    """
+    """Executes mutating queries inside a single atomic transaction with rollback on failure."""
     if not queries:
         return True
 
@@ -153,7 +149,6 @@ def execute_atomic_batch(db_path: str, queries: list[dict]) -> bool:
 
     conn = None
     try:
-        # isolation_level=None lets us control BEGIN / COMMIT / ROLLBACK explicitly
         conn = sqlite3.connect(db_path, isolation_level=None)
         cursor = conn.cursor()
 
@@ -248,7 +243,7 @@ def generate_with_fallback(prompt: str):
                 ),
             )
         except Exception as e:
-            print(f"Model {model_name} unavailable ({type(e).__name__}). Switching to backup model...")
+            print(f"Model {model_name} unavailable ({type(e).__name__}: {e}). Switching to backup model...")
             last_error = e
     raise last_error
 
@@ -269,6 +264,33 @@ def authenticate_head_user(reason: str) -> bool:
     return False
 
 
+def _run_report_deliverables(report_spec, raw_columns: list[str], raw_rows: list[tuple]) -> None:
+    """Applies data-clarity rules and exports Excel and/or BI deliverables."""
+    if not report_spec:
+        return
+    if not raw_columns or not raw_rows:
+        print("  Report skipped: no rows returned to format.")
+        return
+
+    norm = normalize_query_results(raw_columns, raw_rows, report_spec)
+
+    if report_spec.excel_filename:
+        try:
+            xlsx_path = export_excel_report(norm, report_spec)
+            print(f"  Exported Excel report: {xlsx_path}")
+        except PermissionError as err:
+            print(f"  Excel export warning: {err}")
+
+    if report_spec.bi_export_prefix:
+        csv_path, spec_path = export_bi_bundle(norm, report_spec)
+        print(f"  Exported BI bundle: {csv_path} and {spec_path}")
+
+    if report_spec.include_data_quality_notes and norm.clarity_notes:
+        print("  Data Clarity Notes:")
+        for note in norm.clarity_notes:
+            print(f"    - {note}")
+
+
 def ask_database(user_question: str, max_retries: int = 3) -> None:
     global CURRENT_DB
     available_dbs = list_available_databases()
@@ -284,7 +306,7 @@ Active Database Schema:
 {schema}
 
 Rules:
-1. Compound Single-Prompt Requests: A single user prompt may combine creating/switching a .db file, creating tables (`ADMIN_DDL`), inserting/querying data (`WRITE`/`READ`), AND/OR running a bulk action (`bulk_action`). Populate ALL relevant fields in one response—they will execute in strict order: (1) db_file_action -> (2) queries -> (3) bulk_action.
+1. Compound Single-Prompt Requests: A single user prompt may combine creating/switching a .db file, creating tables (`ADMIN_DDL`), inserting/querying data (`WRITE`/`READ`), AND/OR running a bulk action (`bulk_action`). Populate ALL relevant fields in one response—they will execute in strict order: (1) db_file_action -> (2) queries -> (3) bulk_action -> (4) report_spec.
 2. Database File Operations:
   - CREATE a new .db file: set `db_file_action="CREATE"`, `target_db="<name>.db"`. (Never generate SQL `CREATE DATABASE`).
   - CONNECT/SWITCH to an existing .db file: set `db_file_action="SWITCH"`, `target_db="<name>.db"`.
@@ -302,7 +324,10 @@ Rules:
   - Use `BULK_SEED` ONLY when the user explicitly asks to generate synthetic, fake, dummy, or random test records (e.g., "generate 1000 random records").
   - NEVER use `BULK_SEED` when the user provides explicit values (e.g., "(dlcd 34), (cn 26)")—use normal `WRITE` SQL `INSERT` statements in `queries` instead.
   - Use `EXPORT_CSV` ONLY when the user explicitly asks to export or save a table to a `.csv` file.
-9. User Request: {user_question}
+9. Client Reports & BI Exports (`report_spec`):
+  - Populate `report_spec` when the user asks for a client report, formatted Excel workbook (`.xlsx`), or BI export (Power BI / Tableau / CSV + metric spec).
+  - Include a `READ` query in `queries` to retrieve the data, and define `ColumnClarityRule` items with human-readable `display_name` (including units), `semantic_type`, `excel_number_format` (such as `DD-MMM-YYYY`, `#,##0.00`, `0.0%`), `value_map` for raw codes/flags, `null_display`, and `include_in_totals`.
+10. User Request: {user_question}
 """
 
     for attempt in range(1, max_retries + 1):
@@ -310,8 +335,8 @@ Rules:
 
         try:
             response = generate_with_fallback(conversation_prompt)
-        except Exception:
-            print("All Gemini servers are temporarily busy or timed out. Wait 15 seconds and try again.")
+        except Exception as exc:
+            print(f"All Gemini servers are temporarily busy or failed ({type(exc).__name__}: {exc}).")
             return
 
         try:
@@ -415,6 +440,9 @@ Rules:
         if not parsed.queries and not parsed.bulk_action:
             return
 
+        last_read_columns: list[str] = []
+        last_read_rows: list[tuple] = []
+
         # Step 2: Pre-validate & Execute SQL Queries (DDL first, then WRITE/READ)
         if parsed.queries:
             for step in parsed.queries:
@@ -438,7 +466,19 @@ Rules:
                         rows = execute_read_only_query(step.sql_query, CURRENT_DB)
                         if not rows:
                             print("  (No rows found — table is empty)")
+                            last_read_columns = []
+                            last_read_rows = []
                         else:
+                            if isinstance(rows[0], dict):
+                                last_read_columns = list(rows[0].keys())
+                                last_read_rows = [tuple(r.values()) for r in rows]
+                            elif hasattr(rows[0], "keys"):
+                                last_read_columns = list(rows[0].keys())
+                                last_read_rows = [tuple(r) for r in rows]
+                            else:
+                                last_read_columns = []
+                                last_read_rows = [tuple(r) if not isinstance(r, tuple) else r for r in rows]
+
                             for row in rows[:50]:
                                 print(f"  {row}")
                             if len(rows) > 50:
@@ -464,7 +504,7 @@ Rules:
                             print("  Schema updated successfully!")
                         else:
                             print("  Cancelled.")
-                            return  # Stop dependent INSERT/BULK_SEED if CREATE TABLE was cancelled
+                            return
 
             except sqlite3.Error as db_error:
                 print(f"SQLite Error caught on {CURRENT_DB}: {db_error}")
@@ -495,6 +535,10 @@ Fix the broken query in `queries` based on this error and the schema.
                 print(f"  {result_msg}")
             except (sqlite3.Error, ValueError) as err:
                 print(f"Bulk operation failed: {err}")
+
+        # Step 4: Client Report & Clarity Deliverables
+        if parsed.report_spec:
+            _run_report_deliverables(parsed.report_spec, last_read_columns, last_read_rows)
 
         return
 
