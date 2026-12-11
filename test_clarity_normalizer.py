@@ -1,8 +1,7 @@
 from datetime import date, datetime
-import pytest
 
 from clarity_normalizer import NormalizationResult, normalize_query_results
-from models import ClientReportSpec, ColumnClarityRule
+from models import ClientReportSpec, CodeMapping, ColumnClarityRule
 
 
 def test_normalize_nulls_and_blank_strings():
@@ -64,13 +63,19 @@ def test_normalize_value_map_and_unmapped_codes():
                 source_column="status_code",
                 display_name="Order Status",
                 semantic_type="boolean_or_code",
-                value_map={"1": "Delivered", "0": "Pending"},
+                value_mappings=[
+                    CodeMapping(raw_value="1", display_value="Delivered"),
+                    CodeMapping(raw_value="0", display_value="Pending"),
+                ],
             ),
             ColumnClarityRule(
                 source_column="paid_flag",
                 display_name="Paid Status",
                 semantic_type="boolean_or_code",
-                value_map={"Y": "Paid", "N": "Unpaid"},
+                value_mappings=[
+                    CodeMapping(raw_value="Y", display_value="Paid"),
+                    CodeMapping(raw_value="N", display_value="Unpaid"),
+                ],
             ),
         ],
     )

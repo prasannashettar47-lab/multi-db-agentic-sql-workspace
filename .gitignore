@@ -2,3 +2,14 @@
 venv/
 __pycache__/
 *.pyc
+.env
+venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+run_audit_log.json
+run_audit_summary.md
+*_dashboard.html
+*_report.xlsx
+*_bi_data.csv
+*_bi_spec.md

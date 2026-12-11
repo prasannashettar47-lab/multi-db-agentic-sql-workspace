@@ -1,573 +1,678 @@
-import os
+from __future__ import annotations
+
 import csv
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import random
+import re
 import sqlite3
-import getpass
+import time
+from typing import Any, Optional
+
 from dotenv import load_dotenv
 from faker import Faker
 from google import genai
 from google.genai import types
-from pydantic import ValidationError
+from google.genai.errors import APIError, ServerError
 
-from models import SQLResponse, BulkDataAction
-from schema_reader import (
-    sanitize_db_name,
-    list_available_databases,
-    create_database_file,
-    rename_database_file,
-    delete_database_file,
-    get_database_schema,
-    execute_read_only_query,
-    execute_write_query,
-    execute_ddl_query,
-)
-from clarity_normalizer import normalize_query_results
-from excel_exporter import export_excel_report
 from bi_exporter import export_bi_bundle
+from clarity_normalizer import normalize_query_results
+from dashboard_exporter import export_html_dashboard
+from excel_exporter import export_excel_report
+from file_ingestor import ingest_file_into_sqlite, query_across_databases
+from models import BulkDataAction, ClientReportSpec, CrossDbQuery, DbFileAction, FileIngestAction, SQLResponse
 
 load_dotenv()
 
-fake = Faker("en_IN")
+PRIMARY_MODEL = "gemini-3.5-flash-lite"
+BACKUP_MODEL = "gemini-3.5-flash"
+MODEL_CHAIN = [PRIMARY_MODEL, BACKUP_MODEL]
 
-# 25s timeout per attempt so structured report_spec payloads have room to complete
-client = genai.Client(
-    api_key=os.getenv("GEMINI_API_KEY"),
-    http_options=types.HttpOptions(
-        timeout=25_000,  # 25 seconds in milliseconds
-        retry_options=types.HttpRetryOptions(attempts=1),
-    ),
-)
-
-ADMIN_USER = os.getenv("ADMIN_USERNAME")
-ADMIN_PASS = os.getenv("ADMIN_PASSWORD")
-
-READ_PREFIXES = ("SELECT", "WITH", "PRAGMA")
-WRITE_PREFIXES = ("INSERT", "UPDATE", "DELETE")
-DDL_PREFIXES = ("CREATE", "DROP", "ALTER")
-
-FALLBACK_MODELS = [
-    "gemini-3.5-flash-lite",
-    "gemini-3.5-flash",
+BLOCKED_SQL_PATTERNS = [
+    r"\bATTACH\b",
+    r"\bDETACH\b",
+    r"\bPRAGMA\s+WRITABLE_SCHEMA\b",
+    r"\bDROP\s+DATABASE\b",
+    r"\bLOAD_EXTENSION\b",
 ]
 
-CURRENT_DB: str | None = None
-NEW_SESSION_DBS: set[str] = set()
-ADMIN_SESSION_AUTHENTICATED = False
+
+def create_gemini_client() -> genai.Client:
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY is not set in environment or .env file.")
+    return genai.Client(api_key=api_key)
 
 
-def _generate_fake_value(col_name: str, col_type: str):
-    """Maps any column name/type dynamically to realistic Faker values."""
-    name = col_name.lower()
-    ctype = col_type.upper()
-
-    if "email" in name:
-        return fake.unique.email()
-    if "phone" in name or "mobile" in name:
-        return fake.phone_number()
-    if "city" in name or "location" in name:
-        return fake.city()
-    if "name" in name:
-        return fake.name()
-    if "branch" in name or "dept" in name or "department" in name:
-        return fake.random_element(["CSE", "ECE", "AI&ML", "EEE", "MECH"])
-    if "cgpa" in name or "gpa" in name:
-        return round(fake.pyfloat(min_value=6.0, max_value=9.9), 2)
-    if "price" in name or "salary" in name or "amount" in name or "REAL" in ctype or "FLOAT" in ctype:
-        return round(fake.pyfloat(min_value=10.0, max_value=9999.0), 2)
-    if "INT" in ctype:
-        return fake.random_int(min=1, max=100)
-    return fake.word().capitalize()
+def _is_non_retryable_error(exc: Exception) -> bool:
+    msg = str(exc)
+    non_retryable_markers = (
+        "additionalProperties",
+        "API_KEY_INVALID",
+        "INVALID_ARGUMENT",
+        "PERMISSION_DENIED",
+    )
+    return any(marker in msg for marker in non_retryable_markers)
 
 
-def execute_bulk_action(db_path: str, plan: BulkDataAction) -> str:
-    """Executes high-volume seeding or streaming CSV exports safely in Python."""
-    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
-        valid_tables = {
-            row[0]
-            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-        }
-        if plan.table_name not in valid_tables:
-            raise ValueError(f"Table '{plan.table_name}' does not exist in {db_path}.")
+def generate_with_fallback(
+    client: genai.Client,
+    contents: str,
+    response_schema: Any = SQLResponse,
+    max_rounds: int = 3,
+    timeout_ms: int = 60_000,
+):
+    last_error: Optional[Exception] = None
 
-        col_info = conn.execute(f"PRAGMA table_info({plan.table_name})").fetchall()
+    for round_idx in range(1, max_rounds + 1):
+        for model_name in MODEL_CHAIN:
+            try:
+                print(f"--- Attempt {round_idx} ({model_name}) ---")
+                print(f"Querying {model_name}...")
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=response_schema,
+                        temperature=0.1,
+                        http_options=types.HttpOptions(timeout=timeout_ms),
+                    ),
+                )
+                return response
+            except Exception as exc:
+                last_error = exc
+                if _is_non_retryable_error(exc):
+                    raise
+                if isinstance(exc, ServerError):
+                    print(f"Model {model_name} unavailable ({exc}). Switching to backup model...")
+                elif isinstance(exc, APIError):
+                    print(f"Model {model_name} API error ({exc}). Switching to backup model...")
+                else:
+                    print(f"Model {model_name} failed ({type(exc).__name__}: {exc}). Switching to backup model...")
 
-    if plan.action == "BULK_SEED":
-        fake.unique.clear()
-        insert_cols = [
-            (col[1], col[2])
-            for col in col_info
-            if not (col[5] == 1 and "INT" in col[2].upper())
-        ]
-        if not insert_cols:
-            raise ValueError(f"No insertable columns found in '{plan.table_name}'.")
+        if round_idx < max_rounds:
+            sleep_s = (2 ** round_idx) + random.uniform(0.25, 1.0)
+            print(f"All Gemini models busy or timed out in round {round_idx}. Retrying in {sleep_s:.1f}s...")
+            time.sleep(sleep_s)
 
-        col_names = ", ".join(c[0] for c in insert_cols)
-        placeholders = ", ".join("?" for _ in insert_cols)
-        rows = [
-            tuple(_generate_fake_value(cname, ctype) for cname, ctype in insert_cols)
-            for _ in range(plan.row_count)
-        ]
-
-        with sqlite3.connect(db_path) as conn:
-            conn.executemany(
-                f"INSERT INTO {plan.table_name} ({col_names}) VALUES ({placeholders})",
-                rows,
-            )
-        return f"Inserted {len(rows)} validated rows into '{plan.table_name}'."
-
-    elif plan.action == "EXPORT_CSV":
-        safe_csv_name = os.path.basename(plan.output_path) or "export.csv"
-        if not safe_csv_name.lower().endswith(".csv"):
-            safe_csv_name += ".csv"
-
-        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
-            cursor = conn.execute(f"SELECT * FROM {plan.table_name}")
-            headers = [desc[0] for desc in cursor.description]
-            with open(safe_csv_name, "w", newline="", encoding="utf-8") as f:
-                writer = csv.writer(f)
-                writer.writerow(headers)
-                while chunk := cursor.fetchmany(1000):
-                    writer.writerows(chunk)
-        return f"Streamed '{plan.table_name}' to {safe_csv_name} safely."
-
-    raise ValueError(f"Unsupported bulk action: {plan.action}")
+    raise RuntimeError(f"All Gemini servers are temporarily busy or failed: {last_error}")
 
 
-def execute_atomic_batch(db_path: str, queries: list[dict]) -> bool:
-    """Executes mutating queries inside a single atomic transaction with rollback on failure."""
-    if not queries:
-        return True
+def _sanitize_db_filename(name: str) -> str:
+    cleaned = Path(name.strip()).name
+    if not cleaned:
+        raise ValueError("Database filename cannot be empty.")
+    if not cleaned.lower().endswith(".db"):
+        cleaned = f"{cleaned}.db"
+    return cleaned
 
-    print(f"\n--- Proposed Batch ({len(queries)} action(s) on {db_path}) ---")
-    for idx, q in enumerate(queries, start=1):
-        print(f"  {idx}. [{q['action_type']}] {q['description']}")
-        print(f"     SQL: {q['sql']}")
 
-    confirm = input(f"\nApprove executing all {len(queries)} action(s) as an atomic batch? (yes/no): ").strip().lower()
-    if confirm != "yes":
-        print("Batch cancelled. No changes were made.")
-        return False
+def _sql_has_blocked_pattern(sql_query: str) -> Optional[str]:
+    for pattern in BLOCKED_SQL_PATTERNS:
+        if re.search(pattern, sql_query, flags=re.IGNORECASE):
+            return pattern
+    return None
 
-    conn = None
+
+def _confirm_action(prompt_text: str) -> bool:
+    ans = input(f"{prompt_text} (yes/no): ").strip().lower()
+    return ans in {"y", "yes"}
+
+
+def _inspect_schema(db_path: str) -> str:
+    path = Path(db_path)
+    if not path.exists():
+        return f"Database file '{db_path}' does not exist."
+
+    uri = f"file:{path.resolve().as_posix()}?mode=ro"
     try:
-        conn = sqlite3.connect(db_path, isolation_level=None)
-        cursor = conn.cursor()
-
-        cursor.execute("BEGIN TRANSACTION;")
-        for q in queries:
-            cursor.execute(q["sql"])
-
-        cursor.execute("COMMIT;")
-        print(f"Batch committed! All {len(queries)} action(s) succeeded.")
-        return True
-
-    except (sqlite3.Error, Exception) as err:
-        if conn:
-            conn.execute("ROLLBACK;")
-        print(f"[ROLLBACK] Batch failed ({err}). All partial changes were undone.")
-        return False
-
-    finally:
-        if conn:
+        conn = sqlite3.connect(uri, uri=True)
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+        tables = cur.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        ).fetchall()
+        if not tables:
             conn.close()
+            return f"Database '{db_path}' has no user tables."
+
+        lines: list[str] = []
+        for tbl in tables:
+            tname = tbl["name"]
+            cols = cur.execute(f'PRAGMA table_info("{tname}")').fetchall()
+            row_cnt = cur.execute(f'SELECT COUNT(*) AS cnt FROM "{tname}"').fetchone()["cnt"]
+            col_desc = ", ".join(f"{c['name']} {c['type']}" for c in cols)
+            lines.append(f"- {tname} ({col_desc}) [rows={row_cnt}]")
+        conn.close()
+        return "\n".join(lines)
+    except sqlite3.Error as exc:
+        return f"Schema inspection error on '{db_path}': {exc}"
 
 
-def show_startup_databases() -> None:
-    """Displays existing .db files on launch without connecting to any of them."""
-    dbs = list_available_databases()
-    print("\n==========================================")
-    print("  MULTI-DATABASE AGENTIC SQL WORKSPACE")
-    print("==========================================")
-    if not dbs:
-        print("Status: No .db files found in this folder.")
-        print("Tip: Tell me to create one (e.g., 'Create one.db and connect to it').")
-    else:
-        print(f"Found {len(dbs)} existing database(s) in folder:")
-        for idx, db in enumerate(dbs, 1):
-            print(f"  {idx}. {db}")
-        print("\nStatus: Not connected to any database yet.")
-        print("Tip: Say 'Connect to sales.db', 'switch the database', or 'Create one.db'.")
-    print("==========================================")
+def _collect_db_file_actions(parsed: SQLResponse) -> list[DbFileAction]:
+    actions: list[DbFileAction] = []
+    if parsed.db_file_actions:
+        actions.extend(parsed.db_file_actions)
+    if parsed.db_file_action:
+        single = DbFileAction(
+            action=parsed.db_file_action,
+            target_db=parsed.target_db,
+            new_db_name=parsed.new_db_name,
+        )
+        if not actions or (
+            actions[0].action != single.action
+            or actions[0].target_db != single.target_db
+            or actions[0].new_db_name != single.new_db_name
+        ):
+            actions.insert(0, single)
+    return actions
 
 
-def interactive_switch_database() -> None:
-    """Shows available .db files and lets the user switch by number or filename."""
-    global CURRENT_DB
-    dbs = list_available_databases()
+def _handle_db_file_actions(parsed: SQLResponse, current_db: Optional[str], run_events: list[str]) -> Optional[str]:
+    actions = _collect_db_file_actions(parsed)
+    if not actions:
+        return current_db
 
-    if not dbs:
-        print("No .db files found in this folder. Say 'Create <name>.db' to make one.")
-        return
+    for item in actions:
+        action = item.action
+        target = _sanitize_db_filename(item.target_db) if item.target_db else None
 
-    print("\nAvailable databases in folder:")
-    for idx, db in enumerate(dbs, 1):
-        active_tag = " (currently active)" if db == CURRENT_DB else ""
-        print(f"  {idx}. {db}{active_tag}")
-
-    choice = input("Enter database number or filename to switch (or 'cancel'): ").strip()
-    if choice.lower() == "cancel" or not choice:
-        print("Switch cancelled.")
-        return
-
-    if choice.isdigit():
-        idx = int(choice) - 1
-        if 0 <= idx < len(dbs):
-            CURRENT_DB = dbs[idx]
-            print(f"Switched active database to: {CURRENT_DB}")
-        else:
-            print("Invalid selection number.")
-    else:
-        try:
-            target = sanitize_db_name(choice)
-            if os.path.exists(target):
-                CURRENT_DB = target
-                print(f"Switched active database to: {CURRENT_DB}")
+        if action == "CREATE":
+            if not target:
+                print("No target_db specified for CREATE.")
+                continue
+            target_path = Path(target)
+            if target_path.exists():
+                print(f"Database '{target}' already exists. Connecting to it.")
             else:
+                conn = sqlite3.connect(str(target_path))
+                conn.close()
+                print(f"Created and connected to new database: {target}")
+            current_db = target
+            run_events.append(f"DB CREATE/CONNECT: {target}")
+
+        elif action == "SWITCH":
+            if not target:
+                print("No target_db specified for SWITCH.")
+                continue
+            if not Path(target).exists():
                 print(f"Database '{target}' does not exist.")
-        except ValueError as err:
-            print(f"Invalid name: {err}")
+                continue
+            print(f"Connected to database: {target}")
+            current_db = target
+            run_events.append(f"DB SWITCH: {target}")
+
+        elif action == "RENAME":
+            source_db = target or current_db
+            if not source_db or not item.new_db_name:
+                print("RENAME requires a source database and new_db_name.")
+                continue
+            new_name = _sanitize_db_filename(item.new_db_name)
+            if not Path(source_db).exists():
+                print(f"Source database '{source_db}' does not exist.")
+                continue
+            if not _confirm_action(f"Confirm renaming database '{source_db}' to '{new_name}'?"):
+                print("Rename cancelled.")
+                continue
+            if Path(new_name).exists():
+                Path(new_name).unlink()
+            Path(source_db).rename(new_name)
+            print(f"Renamed '{source_db}' to '{new_name}'.")
+            run_events.append(f"DB RENAME: {source_db} -> {new_name}")
+            if current_db == source_db:
+                current_db = new_name
+
+        elif action == "DELETE":
+            db_to_delete = target or current_db
+            if not db_to_delete:
+                print("No database specified to DELETE.")
+                continue
+            if not Path(db_to_delete).exists():
+                print(f"Database '{db_to_delete}' does not exist.")
+                if current_db == db_to_delete:
+                    current_db = None
+                continue
+            if not _confirm_action(f"Confirm deleting database '{db_to_delete}'?"):
+                print("Delete cancelled.")
+                continue
+            Path(db_to_delete).unlink()
+            print(f"Deleted database: {db_to_delete}")
+            run_events.append(f"DB DELETE: {db_to_delete}")
+            if current_db == db_to_delete:
+                current_db = None
+
+    return current_db
 
 
-def generate_with_fallback(prompt: str):
-    """Tries active Gemini models in order if one hits 503 traffic, 429 quota, or timeout."""
-    last_error = None
-    for model_name in FALLBACK_MODELS:
+def _handle_file_ingest(ingest: Optional[FileIngestAction], active_db: Optional[str], run_events: list[str]) -> None:
+    if not ingest:
+        return
+    if not active_db:
+        print("Cannot ingest file without an active database.")
+        return
+    if not _confirm_action(f"Ingest '{ingest.source_file}' into '{active_db}'?"):
+        print("File ingestion cancelled.")
+        return
+    try:
+        tbl, cnt = ingest_file_into_sqlite(
+            db_path=active_db,
+            source_file=ingest.source_file,
+            table_name=ingest.table_name,
+            replace_existing=ingest.replace_existing,
+        )
+        print(f"Ingested {cnt} row(s) from '{ingest.source_file}' into table '{tbl}'.")
+        run_events.append(f"FILE INGEST: {ingest.source_file} -> {active_db}.{tbl} ({cnt} rows)")
+    except Exception as exc:
+        print(f"File ingestion error: {exc}")
+
+
+def _handle_cross_db_query(
+    cross: Optional[CrossDbQuery],
+    active_db: Optional[str],
+    run_events: list[str],
+) -> tuple[list[str], list[tuple[Any, ...]]]:
+    if not cross:
+        return [], []
+    if not active_db:
+        print("Cannot run cross-DB query without an active database.")
+        return [], []
+    if not cross.sql_query.strip().lower().startswith(("select", "with")):
+        print("Cross-DB query must be a read-only SELECT or WITH query.")
+        return [], []
+
+    try:
+        cols, rows = query_across_databases(
+            primary_db=active_db,
+            secondary_db=cross.secondary_db,
+            sql_query=cross.sql_query,
+            alias=cross.alias,
+        )
+        print(f"[CROSS-DB READ] ({active_db} + {cross.secondary_db} as {cross.alias})")
+        for r in rows:
+            print(" ", dict(zip(cols, r)))
+        run_events.append(f"CROSS-DB QUERY: {active_db} + {cross.secondary_db} -> {len(rows)} rows")
+        return cols, rows
+    except Exception as exc:
+        print(f"Cross-DB query error: {exc}")
+        return [], []
+
+
+def _repair_failed_sql(
+    client: genai.Client,
+    active_db: str,
+    failed_sql: str,
+    sqlite_err: str,
+    user_question: str,
+) -> Optional[str]:
+    schema_txt = _inspect_schema(active_db)
+    repair_prompt = f"""Fix this failing SQLite query for database '{active_db}'.
+Schema:
+{schema_txt}
+
+Original user goal:
+{user_question}
+
+Failed SQL:
+{failed_sql}
+
+SQLite error:
+{sqlite_err}
+
+Return JSON matching SQLResponse with a corrected READ query in queries[0].sql_query."""
+    try:
+        resp = generate_with_fallback(
+            client=client,
+            contents=repair_prompt,
+            response_schema=SQLResponse,
+            max_rounds=2,
+            timeout_ms=45_000,
+        )
+        fixed = SQLResponse.model_validate_json(resp.text)
+        if fixed.queries:
+            return fixed.queries[0].sql_query
+    except Exception as exc:
+        print(f"  Self-heal repair attempt failed: {exc}")
+    return None
+
+
+def _execute_sql_steps(
+    client: genai.Client,
+    parsed: SQLResponse,
+    active_db: Optional[str],
+    user_question: str,
+    run_events: list[str],
+    max_heal_attempts: int = 2,
+) -> tuple[list[str], list[tuple[Any, ...]]]:
+    last_columns: list[str] = []
+    last_rows: list[tuple[Any, ...]] = []
+
+    if not parsed.queries:
+        return last_columns, last_rows
+
+    if not active_db:
+        print("No active database connected. Connect or CREATE a .db file first.")
+        return last_columns, last_rows
+
+    for step in parsed.queries:
+        blocked = _sql_has_blocked_pattern(step.sql_query)
+        if blocked:
+            print(f"[BLOCKED] Step '{step.label}' matched blocked SQL rule ({blocked}). Skipping.")
+            run_events.append(f"BLOCKED SQL: {step.label} ({blocked})")
+            continue
+
+        action_type = step.action_type
+        if action_type in {"WRITE", "ADMIN_DDL"}:
+            if not _confirm_action(f"Approve {action_type} step '{step.label}' on '{active_db}'?"):
+                print(f"Skipped '{step.label}'.")
+                continue
+
+        current_sql = step.sql_query
+        heal_count = 0
+
+        while True:
+            print(f"[{step.label}] ({action_type} on {active_db})")
+            print(f"SQL: {current_sql}")
+
+            try:
+                if action_type == "READ":
+                    uri = f"file:{Path(active_db).resolve().as_posix()}?mode=ro"
+                    conn = sqlite3.connect(uri, uri=True)
+                    conn.row_factory = sqlite3.Row
+                    cur = conn.cursor()
+                    cur.execute(current_sql)
+                    rows = cur.fetchall()
+                    cols = [d[0] for d in cur.description] if cur.description else []
+                    last_columns = cols
+                    last_rows = [tuple(r) for r in rows]
+                    for r in rows:
+                        print(" ", dict(r))
+                    conn.close()
+                    run_events.append(f"SQL READ '{step.label}': {len(rows)} row(s)")
+                else:
+                    conn = sqlite3.connect(active_db)
+                    cur = conn.cursor()
+                    if ";" in current_sql.strip().rstrip(";"):
+                        cur.executescript(current_sql)
+                    else:
+                        cur.execute(current_sql)
+                    conn.commit()
+                    print(f"  Completed {action_type} step ({cur.rowcount} row(s) affected).")
+                    conn.close()
+                    run_events.append(f"SQL {action_type} '{step.label}': completed")
+                break
+            except sqlite3.Error as exc:
+                print(f"  SQLite error: {exc}")
+                if action_type == "READ" and heal_count < max_heal_attempts:
+                    heal_count += 1
+                    print(f"  Attempting self-healing SQL repair ({heal_count}/{max_heal_attempts})...")
+                    repaired_sql = _repair_failed_sql(
+                        client=client,
+                        active_db=active_db,
+                        failed_sql=current_sql,
+                        sqlite_err=str(exc),
+                        user_question=user_question,
+                    )
+                    if repaired_sql and repaired_sql.strip():
+                        current_sql = repaired_sql.strip()
+                        run_events.append(f"SQL SELF-HEALED '{step.label}' (attempt {heal_count})")
+                        continue
+                run_events.append(f"SQL ERROR '{step.label}': {exc}")
+                break
+
+    return last_columns, last_rows
+
+
+def _execute_bulk_action(bulk: Optional[BulkDataAction], active_db: Optional[str], run_events: list[str]) -> None:
+    if not bulk:
+        return
+    if not active_db:
+        print("Cannot run bulk_action without an active database.")
+        return
+
+    table = bulk.table_name
+    if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", table):
+        print(f"Invalid table name '{table}' for bulk action.")
+        return
+
+    if bulk.action == "EXPORT_CSV":
+        out_csv = bulk.output_path or f"{table}_export.csv"
         try:
-            print(f"Querying {model_name}...")
-            return client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=SQLResponse,
-                    temperature=0.0,
-                ),
-            )
-        except Exception as e:
-            print(f"Model {model_name} unavailable ({type(e).__name__}: {e}). Switching to backup model...")
-            last_error = e
-    raise last_error
+            uri = f"file:{Path(active_db).resolve().as_posix()}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True)
+            cur = conn.cursor()
+            cur.execute(f'SELECT * FROM "{table}"')
+            headers = [d[0] for d in cur.description] if cur.description else []
+            with open(out_csv, "w", encoding="utf-8", newline="") as f:
+                writer = csv.writer(f)
+                if headers:
+                    writer.writerow(headers)
+                count = 0
+                while True:
+                    batch = cur.fetchmany(500)
+                    if not batch:
+                        break
+                    writer.writerows(batch)
+                    count += len(batch)
+            conn.close()
+            print(f"Exported {count} row(s) from '{table}' to '{out_csv}'.")
+            run_events.append(f"EXPORT_CSV: {table} -> {out_csv} ({count} rows)")
+        except sqlite3.Error as exc:
+            print(f"CSV export error: {exc}")
+        return
+
+    if bulk.action == "BULK_SEED":
+        row_count = max(1, min(int(bulk.row_count or 20), 1000))
+        if not _confirm_action(f"Confirm seeding {row_count} synthetic rows into '{table}' on '{active_db}'?"):
+            print("BULK_SEED cancelled.")
+            return
+
+        fake = Faker()
+        try:
+            conn = sqlite3.connect(active_db)
+            cur = conn.cursor()
+            cols_info = cur.execute(f'PRAGMA table_info("{table}")').fetchall()
+            if not cols_info:
+                print(f"Table '{table}' does not exist in '{active_db}'.")
+                conn.close()
+                return
+
+            insert_cols: list[str] = []
+            for c in cols_info:
+                cname = c[1]
+                ctype = (c[2] or "").upper()
+                is_pk = c[5] > 0
+                if is_pk and "INT" in ctype:
+                    continue
+                insert_cols.append(cname)
+
+            if not insert_cols:
+                print(f"No insertable non-PK columns found in '{table}'.")
+                conn.close()
+                return
+
+            placeholders = ", ".join("?" for _ in insert_cols)
+            col_sql = ", ".join(f'"{c}"' for c in insert_cols)
+            sql = f'INSERT INTO "{table}" ({col_sql}) VALUES ({placeholders})'
+
+            payload: list[list[Any]] = []
+            for _ in range(row_count):
+                row_vals: list[Any] = []
+                for c in insert_cols:
+                    cl = c.lower()
+                    if "name" in cl:
+                        row_vals.append(fake.name())
+                    elif "city" in cl:
+                        row_vals.append(fake.city())
+                    elif "email" in cl:
+                        row_vals.append(fake.email())
+                    elif "amount" in cl or "price" in cl or "total" in cl:
+                        row_vals.append(round(random.uniform(100.0, 5000.0), 2))
+                    elif "status" in cl or "flag" in cl:
+                        row_vals.append(random.choice(["1", "0", "Y", "N"]))
+                    elif "date" in cl:
+                        row_vals.append(fake.date_this_year().isoformat())
+                    else:
+                        row_vals.append(fake.word().capitalize())
+                payload.append(row_vals)
+
+            cur.executemany(sql, payload)
+            conn.commit()
+            conn.close()
+            print(f"Inserted {len(payload)} synthetic row(s) into '{table}'.")
+            run_events.append(f"BULK_SEED: {len(payload)} rows -> {table}")
+        except sqlite3.Error as exc:
+            print(f"BULK_SEED error: {exc}")
 
 
-def authenticate_head_user(reason: str) -> bool:
-    """Verifies Head User credentials before protected schema or file operations."""
-    global ADMIN_SESSION_AUTHENTICATED
-    if ADMIN_SESSION_AUTHENTICATED:
-        return True
-
-    print(f"\nADMIN AUTHENTICATION REQUIRED: {reason}")
-    username = input("Username: ").strip()
-    password = getpass.getpass("Password (hidden): ").strip()
-
-    if ADMIN_USER and ADMIN_PASS and username == ADMIN_USER and password == ADMIN_PASS:
-        ADMIN_SESSION_AUTHENTICATED = True
-        return True
-    return False
-
-
-def _run_report_deliverables(report_spec, raw_columns: list[str], raw_rows: list[tuple]) -> None:
-    """Applies data-clarity rules and exports Excel and/or BI deliverables."""
+def _run_report_deliverables(
+    report_spec: Optional[ClientReportSpec],
+    raw_columns: list[str],
+    raw_rows: list[tuple[Any, ...]],
+    run_events: list[str],
+) -> None:
     if not report_spec:
         return
-    if not raw_columns or not raw_rows:
-        print("  Report skipped: no rows returned to format.")
+    if not raw_columns:
+        print("Skipping report export: no query result columns available from a READ step.")
         return
 
     norm = normalize_query_results(raw_columns, raw_rows, report_spec)
 
     if report_spec.excel_filename:
-        try:
-            xlsx_path = export_excel_report(norm, report_spec)
-            print(f"  Exported Excel report: {xlsx_path}")
-        except PermissionError as err:
-            print(f"  Excel export warning: {err}")
+        excel_path = export_excel_report(norm, report_spec)
+        print(f"Exported Excel report: {excel_path}")
+        run_events.append(f"EXPORT EXCEL: {excel_path}")
 
     if report_spec.bi_export_prefix:
         csv_path, spec_path = export_bi_bundle(norm, report_spec)
-        print(f"  Exported BI bundle: {csv_path} and {spec_path}")
+        print(f"Exported BI bundle: {csv_path} and {spec_path}")
+        run_events.append(f"EXPORT BI: {csv_path}, {spec_path}")
 
-    if report_spec.include_data_quality_notes and norm.clarity_notes:
-        print("  Data Clarity Notes:")
-        for note in norm.clarity_notes:
-            print(f"    - {note}")
+    if report_spec.dashboard_filename:
+        dash_path = export_html_dashboard(norm, report_spec)
+        print(f"Exported HTML dashboard: {dash_path}")
+        run_events.append(f"EXPORT DASHBOARD: {dash_path}")
 
 
-def ask_database(user_question: str, max_retries: int = 3) -> None:
-    global CURRENT_DB
-    available_dbs = list_available_databases()
-    schema = get_database_schema(CURRENT_DB)
-
-    conversation_prompt = f"""
-You are an expert SQLite Data Analyst and Multi-Database Workspace Assistant.
-
-Current Active Database: {CURRENT_DB if CURRENT_DB else "NONE (Disconnected)"}
-Existing .db files in folder: {available_dbs if available_dbs else "None"}
-
-Active Database Schema:
-{schema}
-
-Rules:
-1. Compound Single-Prompt Requests: A single user prompt may combine creating/switching a .db file, creating tables (`ADMIN_DDL`), inserting/querying data (`WRITE`/`READ`), AND/OR running a bulk action (`bulk_action`). Populate ALL relevant fields in one response—they will execute in strict order: (1) db_file_action -> (2) queries -> (3) bulk_action -> (4) report_spec.
-2. Database File Operations:
-  - CREATE a new .db file: set `db_file_action="CREATE"`, `target_db="<name>.db"`. (Never generate SQL `CREATE DATABASE`).
-  - CONNECT/SWITCH to an existing .db file: set `db_file_action="SWITCH"`, `target_db="<name>.db"`.
-  - RENAME a .db file: set `db_file_action="RENAME"`, `target_db="<old>.db"`, `new_db_name="<new>.db"`.
-  - DELETE a .db file: set `db_file_action="DELETE"`, `target_db="<name>.db"`.
-3. If Current Active Database is NONE and the user did NOT ask for a database file action, leave `db_file_action=None`, `queries=[]`, and explain in `reasoning` that they must connect to or create a .db file first.
-4. Use ONLY valid SQLite syntax. (SQLite has no TRUNCATE; use DELETE FROM table_name; as WRITE).
-5. Categorize action_type accurately in `queries`:
-  - "READ" for SELECT, WITH, or PRAGMA.
-  - "WRITE" for INSERT, UPDATE, or DELETE.
-  - "ADMIN_DDL" for CREATE TABLE, DROP TABLE, or ALTER TABLE (always place CREATE TABLE before any INSERT in `queries`).
-6. Never generate ATTACH or PRAGMA writable_schema. If requested, set is_safe=False.
-7. If a FOREIGN KEY constraint fails, do NOT invent dummy parent records. Return empty `queries` and explain which parent ID is missing.
-8. Bulk Operations (`bulk_action`):
-  - Use `BULK_SEED` ONLY when the user explicitly asks to generate synthetic, fake, dummy, or random test records (e.g., "generate 1000 random records").
-  - NEVER use `BULK_SEED` when the user provides explicit values (e.g., "(dlcd 34), (cn 26)")—use normal `WRITE` SQL `INSERT` statements in `queries` instead.
-  - Use `EXPORT_CSV` ONLY when the user explicitly asks to export or save a table to a `.csv` file.
-9. Client Reports & BI Exports (`report_spec`):
-  - Populate `report_spec` when the user asks for a client report, formatted Excel workbook (`.xlsx`), or BI export (Power BI / Tableau / CSV + metric spec).
-  - Include a `READ` query in `queries` to retrieve the data, and define `ColumnClarityRule` items with human-readable `display_name` (including units), `semantic_type`, `excel_number_format` (such as `DD-MMM-YYYY`, `#,##0.00`, `0.0%`), `value_map` for raw codes/flags, `null_display`, and `include_in_totals`.
-10. User Request: {user_question}
-"""
-
-    for attempt in range(1, max_retries + 1):
-        print(f"\n--- Attempt {attempt} ---")
-
+def _write_run_audit_summary(active_db: Optional[str], prompt_text: str, run_events: list[str]) -> None:
+    audit_entry = {
+        "timestamp": datetime.now().isoformat(timespec="seconds"),
+        "active_db": active_db,
+        "prompt": prompt_text,
+        "events": run_events,
+    }
+    log_path = Path("run_audit_log.json")
+    existing: list[dict[str, Any]] = []
+    if log_path.exists():
         try:
-            response = generate_with_fallback(conversation_prompt)
-        except Exception as exc:
-            print(f"All Gemini servers are temporarily busy or failed ({type(exc).__name__}: {exc}).")
-            return
+            loaded = json.loads(log_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, list):
+                existing = loaded
+        except Exception:
+            existing = []
+    existing.append(audit_entry)
+    log_path.write_text(json.dumps(existing, indent=2), encoding="utf-8")
 
+    md_lines = [
+        "# Workspace Run Audit Summary",
+        f"- **Last Updated:** {audit_entry['timestamp']}",
+        f"- **Active DB:** {active_db or 'None'}",
+        f"- **Latest Prompt:** {prompt_text}",
+        "## Recent Events",
+    ] + [f"- {ev}" for ev in run_events]
+    Path("run_audit_summary.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+
+
+def run_cli() -> None:
+    client = create_gemini_client()
+    active_db: Optional[str] = None
+    history: list[str] = []
+    last_read_columns: list[str] = []
+    last_read_rows: list[tuple[Any, ...]] = []
+
+    print("Multi-Database Agentic SQLite Workspace (All-in-One Analytics Mode)")
+    print("Type 'exit' or 'quit' to stop.\n")
+
+    while True:
+        prefix = f"[{active_db}]" if active_db else "[DISCONNECTED]"
         try:
+            question = input(f"{prefix} Enter command (or 'exit'): ").strip()
+        except (KeyboardInterrupt, EOFError):
+            print("\nExiting.")
+            break
+
+        if not question:
+            continue
+        if question.lower() in {"exit", "quit"}:
+            print("Goodbye.")
+            break
+
+        schema_context = _inspect_schema(active_db) if active_db else "No active database connected."
+        recent_history = "\n".join(history[-6:]) if history else "None"
+
+        prompt = f"""You are an agentic SQLite data analysis, dashboarding, and reporting assistant.
+Active database: {active_db or "None"}
+Active database schema:
+{schema_context}
+
+Recent conversation history:
+{recent_history}
+
+User request:
+{question}
+
+Return structured JSON matching SQLResponse.
+- For multiple DB file actions (CREATE, SWITCH, RENAME, DELETE), populate db_file_actions in exact order.
+- To load a .csv, .xlsx, or .json file into SQLite, populate file_ingest.
+- To join the active DB with another .db file, populate cross_db_query.
+- For dashboards, Excel reports, or BI bundles, populate report_spec (dashboard_filename, excel_filename, bi_export_prefix, columns with value_mappings).
+- Use only safe SQLite SQL (SELECT, INSERT, UPDATE, DELETE, CREATE TABLE, ALTER TABLE, INDEX). Never use raw ATTACH/DETACH/DROP DATABASE/PRAGMA WRITABLE_SCHEMA."""
+
+        run_events: list[str] = []
+        try:
+            response = generate_with_fallback(
+                client=client,
+                contents=prompt,
+                response_schema=SQLResponse,
+                max_rounds=3,
+                timeout_ms=60_000,
+            )
             parsed = SQLResponse.model_validate_json(response.text)
-        except ValidationError as e:
-            print(f"Pydantic Validation Error: {e}")
-            return
+        except Exception as exc:
+            print(f"Request failed: {exc}\n")
+            _write_run_audit_summary(active_db, question, [f"FAILED: {exc}"])
+            continue
 
         print(f"Reasoning: {parsed.reasoning}")
-
         if not parsed.is_safe:
-            print("Blocked: Request was flagged as unsafe.")
-            return
+            print("Request flagged as unsafe and blocked.\n")
+            _write_run_audit_summary(active_db, question, ["BLOCKED: is_safe=False"])
+            continue
 
-        # Step 1: Handle Database File Actions (CREATE, SWITCH, RENAME, DELETE)
-        if parsed.db_file_action and parsed.target_db:
-            try:
-                target = sanitize_db_name(parsed.target_db)
-            except ValueError as err:
-                print(f"Blocked: {err}")
-                return
+        active_db = _handle_db_file_actions(parsed, active_db, run_events)
+        _handle_file_ingest(parsed.file_ingest, active_db, run_events)
 
-            if parsed.db_file_action == "CREATE":
-                if os.path.exists(target):
-                    print(f"Database '{target}' already exists. Connecting to it...")
-                    CURRENT_DB = target
-                else:
-                    create_database_file(target)
-                    NEW_SESSION_DBS.add(target)
-                    CURRENT_DB = target
-                    print(f"Created and connected to new database: {CURRENT_DB}")
+        cross_cols, cross_rows = _handle_cross_db_query(parsed.cross_db_query, active_db, run_events)
+        if cross_cols:
+            last_read_columns = cross_cols
+            last_read_rows = cross_rows
 
-            elif parsed.db_file_action == "SWITCH":
-                if not os.path.exists(target):
-                    print(f"Database '{target}' does not exist. Available: {available_dbs}")
-                    return
-                CURRENT_DB = target
-                print(f"Connected to database: {CURRENT_DB}")
+        cols, rows = _execute_sql_steps(client, parsed, active_db, question, run_events)
+        if cols:
+            last_read_columns = cols
+            last_read_rows = rows
 
-            elif parsed.db_file_action == "RENAME":
-                if not parsed.new_db_name:
-                    print("Error: Please specify the new database filename.")
-                    return
-                try:
-                    new_target = sanitize_db_name(parsed.new_db_name)
-                except ValueError as err:
-                    print(f"Blocked: {err}")
-                    return
+        _execute_bulk_action(parsed.bulk_action, active_db, run_events)
+        _run_report_deliverables(parsed.report_spec, last_read_columns, last_read_rows, run_events)
+        _write_run_audit_summary(active_db, question, run_events)
 
-                if not os.path.exists(target):
-                    print(f"Database '{target}' does not exist. Available: {available_dbs}")
-                    return
-                if os.path.exists(new_target):
-                    print(f"Cannot rename: '{new_target}' already exists.")
-                    return
-
-                if target not in NEW_SESSION_DBS:
-                    if not authenticate_head_user(f"Rename '{target}' to '{new_target}'"):
-                        print("Access Denied: Only headuser can rename existing databases.")
-                        return
-
-                confirm = input(f"Confirm renaming '{target}' -> '{new_target}'? (yes/no): ")
-                if confirm.strip().lower() == "yes":
-                    rename_database_file(target, new_target)
-                    if target in NEW_SESSION_DBS:
-                        NEW_SESSION_DBS.remove(target)
-                        NEW_SESSION_DBS.add(new_target)
-                    if CURRENT_DB == target:
-                        CURRENT_DB = new_target
-                    print(f"Renamed '{target}' to '{new_target}'.")
-                else:
-                    print("Rename cancelled.")
-
-            elif parsed.db_file_action == "DELETE":
-                if not os.path.exists(target):
-                    print(f"Database '{target}' does not exist. Available: {available_dbs}")
-                    return
-
-                if target not in NEW_SESSION_DBS:
-                    if not authenticate_head_user(f"Delete '{target}' permanently"):
-                        print("Access Denied: Only headuser can delete existing databases.")
-                        return
-
-                confirm = input(f"WARNING: Permanently delete '{target}'? This cannot be undone (yes/no): ")
-                if confirm.strip().lower() == "yes":
-                    delete_database_file(target)
-                    NEW_SESSION_DBS.discard(target)
-                    if CURRENT_DB == target:
-                        CURRENT_DB = None
-                        print(f"Deleted '{target}'. Status is now DISCONNECTED.")
-                    else:
-                        print(f"Deleted '{target}'.")
-                else:
-                    print("Deletion cancelled.")
-
-        if not CURRENT_DB:
-            if not parsed.db_file_action:
-                print("Action needed: No database is connected. Specify which .db file to connect to or create.")
-            return
-
-        if not parsed.queries and not parsed.bulk_action:
-            return
-
-        last_read_columns: list[str] = []
-        last_read_rows: list[tuple] = []
-
-        # Step 2: Pre-validate & Execute SQL Queries (DDL first, then WRITE/READ)
-        if parsed.queries:
-            for step in parsed.queries:
-                cleaned_sql = step.sql_query.strip().upper()
-                if step.action_type == "READ" and not cleaned_sql.startswith(READ_PREFIXES):
-                    print(f"Blocked invalid READ query: {step.sql_query}")
-                    return
-                if step.action_type == "WRITE" and not cleaned_sql.startswith(WRITE_PREFIXES):
-                    print(f"Blocked invalid WRITE query: {step.sql_query}")
-                    return
-                if step.action_type == "ADMIN_DDL" and not cleaned_sql.startswith(DDL_PREFIXES):
-                    print(f"Blocked invalid ADMIN_DDL query: {step.sql_query}")
-                    return
-
-            try:
-                for step in parsed.queries:
-                    print(f"\n[{step.label}] ({step.action_type} on {CURRENT_DB})")
-                    print(f"SQL: {step.sql_query}")
-
-                    if step.action_type == "READ":
-                        rows = execute_read_only_query(step.sql_query, CURRENT_DB)
-                        if not rows:
-                            print("  (No rows found — table is empty)")
-                            last_read_columns = []
-                            last_read_rows = []
-                        else:
-                            if isinstance(rows[0], dict):
-                                last_read_columns = list(rows[0].keys())
-                                last_read_rows = [tuple(r.values()) for r in rows]
-                            elif hasattr(rows[0], "keys"):
-                                last_read_columns = list(rows[0].keys())
-                                last_read_rows = [tuple(r) for r in rows]
-                            else:
-                                last_read_columns = []
-                                last_read_rows = [tuple(r) if not isinstance(r, tuple) else r for r in rows]
-
-                            for row in rows[:50]:
-                                print(f"  {row}")
-                            if len(rows) > 50:
-                                print(f"  ... ({len(rows) - 50} more rows hidden. Say 'export table to CSV' to save all {len(rows)} rows.)")
-
-                    elif step.action_type == "WRITE":
-                        approval = input("Approve executing this data modification? (yes/no): ")
-                        if approval.strip().lower() == "yes":
-                            affected = execute_write_query(step.sql_query, CURRENT_DB)
-                            print(f"  Committed! Rows affected: {affected}")
-                        else:
-                            print("  Skipped by user.")
-
-                    elif step.action_type == "ADMIN_DDL":
-                        if CURRENT_DB not in NEW_SESSION_DBS:
-                            if not authenticate_head_user(f"Modify schema of '{CURRENT_DB}'"):
-                                print("Access Denied: Only headuser can modify existing databases.")
-                                return
-
-                        final_check = input(f"Confirm schema change [{step.sql_query}] on {CURRENT_DB}? (yes/no): ")
-                        if final_check.strip().lower() == "yes":
-                            execute_ddl_query(step.sql_query, CURRENT_DB)
-                            print("  Schema updated successfully!")
-                        else:
-                            print("  Cancelled.")
-                            return
-
-            except sqlite3.Error as db_error:
-                print(f"SQLite Error caught on {CURRENT_DB}: {db_error}")
-                conversation_prompt += f"""
-
-Previous attempt failed on {CURRENT_DB}!
-SQLite Error Message: {db_error}
-Fix the broken query in `queries` based on this error and the schema.
-"""
-                continue
-
-        # Step 3: Execute High-Volume Bulk Actions AFTER tables exist
-        if parsed.bulk_action:
-            if parsed.bulk_action.action == "BULK_SEED":
-                if CURRENT_DB not in NEW_SESSION_DBS:
-                    if not authenticate_head_user(f"Bulk seed {parsed.bulk_action.row_count} rows into '{CURRENT_DB}'"):
-                        print("Access Denied: Only headuser can bulk-write to existing databases.")
-                        return
-                confirm = input(
-                    f"Approve bulk inserting {parsed.bulk_action.row_count} synthetic rows into '{parsed.bulk_action.table_name}' on {CURRENT_DB}? (yes/no): "
-                )
-                if confirm.strip().lower() != "yes":
-                    print("Bulk seed cancelled.")
-                    return
-
-            try:
-                result_msg = execute_bulk_action(CURRENT_DB, parsed.bulk_action)
-                print(f"  {result_msg}")
-            except (sqlite3.Error, ValueError) as err:
-                print(f"Bulk operation failed: {err}")
-
-        # Step 4: Client Report & Clarity Deliverables
-        if parsed.report_spec:
-            _run_report_deliverables(parsed.report_spec, last_read_columns, last_read_rows)
-
-        return
-
-    print("\nFailed to generate valid queries after maximum retries.")
+        history.append(f"User: {question}")
+        history.append(f"Assistant: {parsed.reasoning}")
+        print()
 
 
 if __name__ == "__main__":
-    show_startup_databases()
-    SWITCH_TRIGGERS = {
-        "switch the database",
-        "switch database",
-        "switch the data base",
-        "switch data base",
-        "switch db",
-        "change database",
-        "change the database",
-    }
-    try:
-        while True:
-            status_label = CURRENT_DB if CURRENT_DB else "DISCONNECTED"
-            question = input(f"\n[{status_label}] Enter command (or 'exit'): ")
-            cleaned = question.strip().lower()
-            if cleaned == "exit":
-                print("Session closed.")
-                break
-            if cleaned in SWITCH_TRIGGERS:
-                interactive_switch_database()
-                continue
-            if question.strip():
-                ask_database(question)
-    except KeyboardInterrupt:
-        print("\nSession closed.")
+    run_cli()

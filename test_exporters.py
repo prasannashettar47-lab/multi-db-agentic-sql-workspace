@@ -8,7 +8,7 @@ import pytest
 from bi_exporter import export_bi_bundle
 from clarity_normalizer import NormalizationResult, normalize_query_results
 from excel_exporter import export_excel_report
-from models import ClientReportSpec, ColumnClarityRule
+from models import ClientReportSpec, CodeMapping, ColumnClarityRule
 
 
 def _sample_spec_and_result() -> tuple[ClientReportSpec, NormalizationResult]:
@@ -35,7 +35,10 @@ def _sample_spec_and_result() -> tuple[ClientReportSpec, NormalizationResult]:
                 source_column="status_code",
                 display_name="Order Status",
                 semantic_type="boolean_or_code",
-                value_map={"1": "Delivered", "0": "Pending"},
+                value_mappings=[
+                    CodeMapping(raw_value="1", display_value="Delivered"),
+                    CodeMapping(raw_value="0", display_value="Pending"),
+                ],
             ),
             ColumnClarityRule(
                 source_column="amount",
