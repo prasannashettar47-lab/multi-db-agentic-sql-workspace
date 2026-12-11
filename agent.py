@@ -19,7 +19,7 @@ from google.genai.errors import APIError, ServerError
 
 from bi_exporter import export_bi_bundle
 from clarity_normalizer import normalize_query_results
-from dashboard_exporter import export_html_dashboard
+from dashboard_exporter import DEFAULT_OUTPUT_DIR, export_html_dashboard, resolve_output_path
 from excel_exporter import export_excel_report
 from file_ingestor import ingest_file_into_sqlite, query_across_databases
 from models import BulkDataAction, ClientReportSpec, CrossDbQuery, DbFileAction, FileIngestAction, SQLResponse
@@ -438,14 +438,18 @@ def _execute_bulk_action(bulk: Optional[BulkDataAction], active_db: Optional[str
         return
 
     if bulk.action == "EXPORT_CSV":
-        out_csv = bulk.output_path or f"{table}_export.csv"
+        out_path = resolve_output_path(
+            bulk.output_path or f"{table}_export.csv",
+            default_dir=DEFAULT_OUTPUT_DIR,
+            expected_ext=".csv",
+        )
         try:
             uri = f"file:{Path(active_db).resolve().as_posix()}?mode=ro"
             conn = sqlite3.connect(uri, uri=True)
             cur = conn.cursor()
             cur.execute(f'SELECT * FROM "{table}"')
             headers = [d[0] for d in cur.description] if cur.description else []
-            with open(out_csv, "w", encoding="utf-8", newline="") as f:
+            with open(out_path, "w", encoding="utf-8", newline="") as f:
                 writer = csv.writer(f)
                 if headers:
                     writer.writerow(headers)
@@ -457,8 +461,8 @@ def _execute_bulk_action(bulk: Optional[BulkDataAction], active_db: Optional[str
                     writer.writerows(batch)
                     count += len(batch)
             conn.close()
-            print(f"Exported {count} row(s) from '{table}' to '{out_csv}'.")
-            run_events.append(f"EXPORT_CSV: {table} -> {out_csv} ({count} rows)")
+            print(f"Exported {count} row(s) from '{table}' to '{out_path}'.")
+            run_events.append(f"EXPORT_CSV: {table} -> {out_path} ({count} rows)")
         except sqlite3.Error as exc:
             print(f"CSV export error: {exc}")
         return
@@ -542,29 +546,51 @@ def _run_report_deliverables(
     norm = normalize_query_results(raw_columns, raw_rows, report_spec)
 
     if report_spec.excel_filename:
-        excel_path = export_excel_report(norm, report_spec)
+        excel_target = str(
+            resolve_output_path(
+                report_spec.excel_filename,
+                default_dir=DEFAULT_OUTPUT_DIR,
+                expected_ext=".xlsx",
+            )
+        )
+        excel_path = export_excel_report(norm, report_spec, output_filename=excel_target)
         print(f"Exported Excel report: {excel_path}")
         run_events.append(f"EXPORT EXCEL: {excel_path}")
 
     if report_spec.bi_export_prefix:
-        csv_path, spec_path = export_bi_bundle(norm, report_spec)
+        prefix_target = str(
+            resolve_output_path(
+                report_spec.bi_export_prefix,
+                default_dir=DEFAULT_OUTPUT_DIR,
+                expected_ext=None,
+            )
+        )
+        csv_path, spec_path = export_bi_bundle(norm, report_spec, export_prefix=prefix_target)
         print(f"Exported BI bundle: {csv_path} and {spec_path}")
         run_events.append(f"EXPORT BI: {csv_path}, {spec_path}")
 
     if report_spec.dashboard_filename:
-        dash_path = export_html_dashboard(norm, report_spec)
+        dash_target = str(
+            resolve_output_path(
+                report_spec.dashboard_filename,
+                default_dir=DEFAULT_OUTPUT_DIR,
+                expected_ext=".html",
+            )
+        )
+        dash_path = export_html_dashboard(norm, report_spec, output_path=dash_target)
         print(f"Exported HTML dashboard: {dash_path}")
         run_events.append(f"EXPORT DASHBOARD: {dash_path}")
 
 
 def _write_run_audit_summary(active_db: Optional[str], prompt_text: str, run_events: list[str]) -> None:
+    DEFAULT_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     audit_entry = {
         "timestamp": datetime.now().isoformat(timespec="seconds"),
         "active_db": active_db,
         "prompt": prompt_text,
         "events": run_events,
     }
-    log_path = Path("run_audit_log.json")
+    log_path = DEFAULT_OUTPUT_DIR / "run_audit_log.json"
     existing: list[dict[str, Any]] = []
     if log_path.exists():
         try:
@@ -583,10 +609,11 @@ def _write_run_audit_summary(active_db: Optional[str], prompt_text: str, run_eve
         f"- **Latest Prompt:** {prompt_text}",
         "## Recent Events",
     ] + [f"- {ev}" for ev in run_events]
-    Path("run_audit_summary.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+    (DEFAULT_OUTPUT_DIR / "run_audit_summary.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
 
 
 def run_cli() -> None:
+    DEFAULT_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     client = create_gemini_client()
     active_db: Optional[str] = None
     history: list[str] = []
@@ -594,6 +621,7 @@ def run_cli() -> None:
     last_read_rows: list[tuple[Any, ...]] = []
 
     print("Multi-Database Agentic SQLite Workspace (All-in-One Analytics Mode)")
+    print(f"Generated files spawn in: {DEFAULT_OUTPUT_DIR.resolve()}")
     print("Type 'exit' or 'quit' to stop.\n")
 
     while True:
@@ -625,7 +653,7 @@ User request:
 {question}
 
 Return structured JSON matching SQLResponse.
-- For multiple DB file actions (CREATE, SWITCH, RENAME, DELETE), populate db_file_actions in exact order.
+- For multiple DB file actions (CREATE, SWITCH, RENAME, DELETE), populate db_file_actions in exact execution order.
 - To load a .csv, .xlsx, or .json file into SQLite, populate file_ingest.
 - To join the active DB with another .db file, populate cross_db_query.
 - For dashboards, Excel reports, or BI bundles, populate report_spec (dashboard_filename, excel_filename, bi_export_prefix, columns with value_mappings).

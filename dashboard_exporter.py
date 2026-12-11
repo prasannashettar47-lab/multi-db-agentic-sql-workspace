@@ -10,6 +10,24 @@ from typing import Any, Optional
 from clarity_normalizer import NormalizationResult
 from models import ClientReportSpec
 
+DEFAULT_OUTPUT_DIR = Path("outputs")
+
+
+def resolve_output_path(
+    filename_or_path: str,
+    default_dir: Path = DEFAULT_OUTPUT_DIR,
+    expected_ext: Optional[str] = None,
+) -> Path:
+    default_dir.mkdir(parents=True, exist_ok=True)
+    raw = Path(filename_or_path.strip())
+    if expected_ext:
+        ext = expected_ext if expected_ext.startswith(".") else f".{expected_ext}"
+        if raw.suffix.lower() != ext.lower():
+            raw = raw.with_suffix(ext)
+    if raw.parent == Path("."):
+        return default_dir / raw.name
+    return raw
+
 
 def _default_dashboard_filename(report_spec: Optional[ClientReportSpec]) -> str:
     if report_spec and report_spec.dashboard_filename:
@@ -49,11 +67,13 @@ def export_html_dashboard(
     report_spec: Optional[ClientReportSpec] = None,
     output_path: Optional[str] = None,
 ) -> str:
-    out_file = Path(output_path or _default_dashboard_filename(report_spec))
-    if out_file.suffix.lower() != ".html":
-        out_file = out_file.with_suffix(".html")
+    out_file = resolve_output_path(
+        output_path or _default_dashboard_filename(report_spec),
+        default_dir=DEFAULT_OUTPUT_DIR,
+        expected_ext=".html",
+    )
 
-    title = (report_spec.report_title if report_spec and report_spec.report_title else "Data Analysis Dashboard")
+    title = report_spec.report_title if report_spec and report_spec.report_title else "Data Analysis Dashboard"
     context = (report_spec.client_context if report_spec else "") or ""
     generated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -61,7 +81,6 @@ def export_html_dashboard(
     raw_rows = list(norm.rows)
     rules = list(norm.column_rules)
 
-    # Identify numeric metric columns and categorical dimension columns
     numeric_col_indices: list[int] = []
     category_col_indices: list[int] = []
 
@@ -76,7 +95,6 @@ def export_html_dashboard(
         elif sem == "text" and not is_id_col:
             category_col_indices.append(idx)
 
-    # Fallback if no non-ID numeric column matched semantic_type
     if not numeric_col_indices:
         for idx in range(len(headers)):
             col_name_lower = headers[idx].lower()
@@ -86,7 +104,6 @@ def export_html_dashboard(
                 numeric_col_indices.append(idx)
                 break
 
-    # Compute KPI cards
     kpis: list[dict[str, str]] = [
         {"label": "Total Records", "value": f"{len(raw_rows):,}"},
         {"label": "Columns", "value": f"{len(headers):,}"},
@@ -102,7 +119,6 @@ def export_html_dashboard(
 
     kpis.append({"label": "Clarity Notes", "value": f"{len(norm.clarity_notes):,}"})
 
-    # Build chart series: group primary metric by up to 2 category columns
     charts_payload: list[dict[str, Any]] = []
     primary_metric_idx = numeric_col_indices[0] if numeric_col_indices else None
 
@@ -117,7 +133,6 @@ def export_html_dashboard(
                 if num_val is not None:
                     grouped[cat_key] += num_val
 
-            # Sort descending by value and take top 10
             sorted_items = sorted(grouped.items(), key=lambda kv: kv[1], reverse=True)[:10]
             if sorted_items:
                 charts_payload.append({

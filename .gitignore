@@ -13,3 +13,11 @@ run_audit_summary.md
 *_report.xlsx
 *_bi_data.csv
 *_bi_spec.md
+.env
+venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+outputs/
+run_audit_log.json
+run_audit_summary.md
